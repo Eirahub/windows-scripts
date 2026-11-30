@@ -1,0 +1,52 @@
+name: content-check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  content-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check files, commit messages and the pull request text
+        env:
+          BLOCKED_PATHS: ${{ vars.BLOCKED_PATHS }}
+          BLOCKED_PATTERNS: ${{ vars.BLOCKED_PATTERNS }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BLOCKED_PATHS" ] || [ -z "$BLOCKED_PATTERNS" ]; then
+            echo "::error::The content rules are not available to this run. A maintainer has to look at it."
+            exit 1
+          fi
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-list --max-parents=0 "$HEAD" | tail -n 1)
+          fi
+          fail=0
+          files=$(git diff --name-only --diff-filter=ACMR "$BASE" "$HEAD")
+          if bad=$(printf '%s\n' "$files" | grep -iE "$BLOCKED_PATHS"); then
+            echo "::error::These files may not be added to the repository:"; printf '%s\n' "$bad"; fail=1
+          fi
+          if git diff --unified=0 "$BASE" "$HEAD" | grep -E '^\+[^+]' | grep -qiE "$BLOCKED_PATTERNS"; then
+            echo "::error::The change adds text that does not follow the rules of this repository."
+            git diff --unified=0 "$BASE" "$HEAD" | grep -E '^\+\+\+ |^\+[^+]' | grep -iE -B1 "$BLOCKED_PATTERNS" | grep -E '^\+\+\+ ' || true
+            fail=1
+          fi
+          if git log --format='%an %ae%n%cn %ce%n%B' "$BASE..$HEAD" | grep -qiE "$BLOCKED_PATTERNS"; then
+            echo "::error::A commit message or author does not follow the rules of this repository."; fail=1
+          fi
+          if printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | grep -qiE "$BLOCKED_PATTERNS"; then
+            echo "::error::The pull request title or description does not follow the rules of this repository."; fail=1
+          fi
+          exit $fail
